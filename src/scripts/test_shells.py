@@ -16,14 +16,30 @@ import addon_utils
 
 import bpy
 
-bpy.ops.wm.read_factory_settings(use_empty=True)
-addon_utils.enable("io_scene_nifly", default_set=True)
-addon_utils.enable("highpoly_pipeline", default_set=True)
-
-import highpoly_pipeline as hp  # noqa: E402
-
 ROOT = Path(r"C:\Users\Uporabnik\Desktop\Skyrim-HighPoly-Creatures")
+sys.path.insert(0, str(ROOT / "src" / "blender_addon"))
+sys.path.insert(0, str(ROOT / "tools" / "pynifly"))
 sys.path.insert(0, str(ROOT / "tools" / "pynifly" / "io_scene_nifly"))
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+import io_scene_nifly  # noqa: E402
+import highpoly_pipeline as hp  # noqa: E402
+if not hp.pynifly_ready():
+    try:
+        addon_utils.enable("io_scene_nifly", default_set=True)
+    except Exception:
+        pass
+if not hp.pynifly_ready():
+    try:
+        io_scene_nifly.register()
+    except Exception:
+        pass
+if not hasattr(bpy.types.Scene, "hp"):
+    try:
+        hp.register()
+    except Exception:
+        pass
+
 from pyn.pynifly import NifFile  # noqa: E402
 
 root = hp.project_root(bpy.context)
@@ -111,6 +127,7 @@ rows = []
 for sh in shell_shapes:
     ap = sh.alpha_property
     p = ap.properties if ap else None
+    vc_luma = (sum(c[0] for c in sh.colors) / len(sh.colors)) if sh.colors else 1.0
     rows.append((sh.name,
                  getattr(p, "threshold", None),
                  getattr(p, "flags", None),
@@ -119,10 +136,12 @@ for sh in shell_shapes:
                  sh.shader.flag_rim_lighting,
                  len(sh.bone_weights),
                  len(sh.verts),
-                 sh.textures.get("Diffuse")))
+                 sh.textures.get("Diffuse"),
+                 vc_luma,
+                 sh.shader.flag_vertex_colors))
 for r in rows:
     print(f"      {r[0]}: threshold={r[1]} flags={r[2]} double_sided={r[3]} "
-          f"alpha_test={r[4]} rim={r[5]} bones={r[6]} verts={r[7]}")
+          f"alpha_test={r[4]} rim={r[5]} bones={r[6]} verts={r[7]} ao={r[9]:.2f} vc={r[10]}")
     print(f"         diffuse={r[8]}")
 
 # --- 5. the fur shape made it into the NIF ----------------------------------
@@ -143,9 +162,12 @@ blend_ok = all(r[2] == 4844 for r in rows)
 double_ok = all(r[3] for r in rows)
 skinned_ok = all(r[6] > 0 for r in rows)
 shell_tex_ok = all(r[8] and "shell" in r[8].lower() for r in rows)
+ao_vals = [r[9] for r in sorted(rows, key=lambda x: x[0])]
+ao_ok = (len(ao_vals) >= 2 and ao_vals[0] < 0.50 and ao_vals[-1] > 0.90
+         and all(r[10] for r in rows))
 print(f"    threshold ramp {thresholds} -> {ramp_ok}")
 print(f"    alpha blend flags -> {blend_ok}, double sided -> {double_ok}, "
-      f"skinned -> {skinned_ok}, shell texture -> {shell_tex_ok}")
+      f"skinned -> {skinned_ok}, shell texture -> {shell_tex_ok}, ao ramp -> {ao_ok}")
 
 # --- 4. no vanilla fur ------------------------------------------------------
 fur_gone = "Fur" not in names
@@ -155,7 +177,7 @@ ok = (ok_tex and spread > 0.2 and grown and fur_gone)
 if fur_objs:
     ok = ok and fur_ok and fur_in_nif
 if rows:
-    ok = ok and ramp_ok and blend_ok and double_ok and skinned_ok and shell_tex_ok
+    ok = ok and ramp_ok and blend_ok and double_ok and skinned_ok and shell_tex_ok and ao_ok
 print("=== RESULT:", "SHELL TEST OK" if ok else "SHELL TEST FAILED")
 
 

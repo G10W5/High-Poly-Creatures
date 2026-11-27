@@ -71,17 +71,20 @@ def main() -> int:
 
     an = anisotropy(alpha)
     cr = crossings(alpha)
-    print(f"=== strand mask: anisotropy {an:.2f}  crossings {cr}")
-    print(f"    FluffyWorks:  anisotropy {FLUFFWORKS_ANISOTROPY}  "
-          f"crossings {FLUFFWORKS_CROSSINGS}")
+    cov_15 = float((alpha > 15.0 / 255.0).mean())
+    cov_235 = float((alpha > 235.0 / 255.0).mean())
+    spread = cov_15 - cov_235
+    print(f"=== conical hair mask: anisotropy {an:.2f}  crossings {cr}")
+    print(f"    alpha min={alpha.min():.3f} max={alpha.max():.3f} mean={alpha.mean():.3f}")
+    print(f"    taper coverage: >15/255={cov_15:.3f}, >235/255={cov_235:.3f}, spread={spread:.3f}")
 
-    check(an >= FLUFFWORKS_ANISOTROPY * 0.65,
-          f"the strands comb (anisotropy {an:.2f}, was 1.78 before the fix)")
-    check(abs(cr - FLUFFWORKS_CROSSINGS) < FLUFFWORKS_CROSSINGS * 0.4,
-          f"the strands are the right fineness ({cr} against "
-          f"{FLUFFWORKS_CROSSINGS})")
-    check(alpha.min() >= 0.0 and alpha.max() <= 1.0, "the alpha is a clean 0-1 range")
-    check(0.15 < alpha.mean() < 0.75, f"the coverage is sane (mean {alpha.mean():.2f})")
+    check(alpha.min() <= 0.02, f"no solid floor (min {alpha.min():.3f} <= 0.02)")
+    check(alpha.max() >= 0.95, f"full guard hair peaks (max {alpha.max():.3f} >= 0.95)")
+    check(cr >= 400, f"high hair strand density (crossings {cr} >= 400)")
+    check(an < 2.2, f"isotropic cellular hair cross-sections (anisotropy {an:.2f} < 2.2)")
+    check(0.40 <= cov_15 <= 0.90, f"inner shell coverage sane (>15/255 = {cov_15:.3f})")
+    check(0.005 <= cov_235 <= 0.15, f"outermost tip coverage sparse (>235/255 = {cov_235:.3f})")
+    check(spread > 0.35, f"broad taper spread ({spread:.3f} > 0.35)")
 
     print("=== RESULT:", "MASK QUALITY OK" if not failures else f"{len(failures)} FAILURES")
     return 0 if not failures else 1

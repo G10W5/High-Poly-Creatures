@@ -286,6 +286,8 @@ def ensure_vertex_color(obj):
 def do_load_vanilla(context, creature: Creature, root: Path) -> str:
     if not ensure_pynifly():
         raise RuntimeError(PNIFLY_HINT)
+    if bpy.context.preferences.filepaths.texture_directory in ("//", "/", "\\"):
+        bpy.context.preferences.filepaths.texture_directory = ""
     clear_pipeline()
     nif = main_nif(root, creature)
     if not nif:
@@ -1267,16 +1269,14 @@ def do_setup_material(context, creature: Creature, root: Path) -> str:
 # taper is what makes it read as fur instead of a stack of skins.
 SHELL_PREFIX = "HP_Shell"
 SHELL_ALPHA_FLAGS = 4844        # PyNifly's default: alpha blend + alpha test
-SHELL_THRESHOLD_TOP = 170      # the outermost layer cuts at this alpha: lower = longer, fuzzier
+SHELL_THRESHOLD_TOP = 235       # outermost layer cuts near peak cone height
 
-# The strand mask, tuned against FluffyWorks' own mask: the flow vectors are
-# smoothed so the strands comb in parallel, and a fine octave adds the strand
-# detail.  Measured on the wolf: anisotropy 4.2 (FluffyWorks 5.3, the raw
-# gradient 1.8) and 871 strand crossings along a scanline (FluffyWorks 929).
-SHELL_LUMA_BLUR = 40
-SHELL_FLOW_BLUR = 80
-SHELL_FINE_CELLS = 4000
-SHELL_FINE_AMOUNT = 0.3
+# Lengyel conical hair shell texture parameters:
+# Each cell places a jittered hair cone of varying height and radius so
+# successive alpha-test thresholds naturally taper dense undercoat -> sparse guard tips.
+SHELL_HAIR_CELLS = 640          # primary guard + mid hairs
+SHELL_UNDERCOAT_CELLS = 960     # fine dense undercoat
+SHELL_CLUMP_CELLS = 48          # macro tuft height variation
 
 
 def _box_blur(array, radius: int):
@@ -1438,23 +1438,71 @@ def do_rebuild_fur(root: Path, creature: Creature) -> str:
     return f"fur texture rebuilt from {path.name}"
 
 
+def _hair_cones(
+    height: int,
+    width: int,
+    cells: int,
+    rng,
+    height_min: float,
+    height_max: float,
+    radius_min: float,
+    radius_max: float,
+):
+    """Cellular (Worley) conical hair field for 3D shell fur extrusion.
+
+    Each grid cell spawns one hair cone with a jittered center, randomized
+    peak height, and randomized base radius.  Successive alpha-test thresholds
+    cut each cone at a shrinking cross-section, producing individual tapered
+    hair wisps in 3D instead of extruded 2D stripes.
+    """
+    import numpy as np
+
+    rx = rng.uniform(0.15, 0.85, (cells, cells)).astype(np.float32)
+    ry = rng.uniform(0.15, 0.85, (cells, cells)).astype(np.float32)
+    u = rng.random((cells, cells)).astype(np.float32)
+    h_grid = np.float32(height_min) + np.float32(height_max - height_min) * (u ** 0.90)
+    r_grid = rng.uniform(radius_min, radius_max, (cells, cells)).astype(np.float32)
+    s_grid = rng.uniform(-0.07, 0.07, (cells, cells)).astype(np.float32)
+
+    xs_cell = np.linspace(0.0, float(cells), width, endpoint=False, dtype=np.float32)[None, :]
+    ys_cell = np.linspace(0.0, float(cells), height, endpoint=False, dtype=np.float32)[:, None]
+    cx = np.floor(xs_cell).astype(np.int32)
+    cy = np.floor(ys_cell).astype(np.int32)
+    fx = xs_cell - cx
+    fy = ys_cell - cy
+
+    best_cone = np.zeros((height, width), dtype=np.float32)
+    best_shade = np.zeros((height, width), dtype=np.float32)
+
+    for dy in (-1, 0, 1):
+        ny = (cy + dy) % cells
+        oy = np.float32(dy)
+        for dx in (-1, 0, 1):
+            nx = (cx + dx) % cells
+            ox = np.float32(dx)
+            dx_val = fx - (ox + rx[ny, nx])
+            dy_val = fy - (oy + ry[ny, nx])
+            dist = np.sqrt(dx_val * dx_val + dy_val * dy_val)
+            r = r_grid[ny, nx]
+            t = np.clip(1.0 - (dist / r) ** 1.55, 0.0, 1.0)
+            cone = h_grid[ny, nx] * t
+            mask = cone > best_cone
+            best_cone = np.where(mask, cone, best_cone)
+            best_shade = np.where(mask, s_grid[ny, nx], best_shade)
+
+    return best_cone, best_shade
+
+
 def _make_shell_image(diffuse_img, name: str, tex_dir=None, seed: int = 7):
-    """Build the shell texture: fur colour in RGB, strand mask in alpha.
+    """Build the shell texture: fur colour in RGB, conical strand height in alpha.
 
-    The alpha is what turns a stack of copies into fur, so it has to be made
-    of long thin wisps, not blobs:
-
-      * the fur flow comes from the model's own coat - the gradient of the
-        blurred diffuse points across the sculpted strands, so the flow is
-        perpendicular to it;
-      * a noise field is then *averaged along that flow*, which stretches it
-        into long thin strands that comb the right way;
-      * the strands are then sharpened into wisps and scaled by a blurred
-        version of the diffuse, so the dark parts of the coat (eyes, nose)
-        get no fur.
-
-    A soft base value keeps a wide spread of alpha values, which is what lets
-    the per-layer thresholds thin the fur out.
+    Uses Lengyel's cellular hair cone formulation:
+      * a primary hair grid and a finer undercoat grid place 3D cones in UV space
+        with randomized heights and radii (no opaque alpha floor, so inner
+        shells still have gaps between hair roots and outer shells taper to fine tips);
+      * a low-frequency value noise clump field varies tuft lengths naturally;
+      * automatic luma coverage or a painted <creature>_furmask.png masks bare skin;
+      * per-hair shade variation gives individual strands depth without harsh stripes.
     """
     import numpy as np
 
@@ -1463,65 +1511,17 @@ def _make_shell_image(diffuse_img, name: str, tex_dir=None, seed: int = 7):
     rgb = pixels[:, :, :3].copy()
     luma = rgb[:, :, 0] * 0.3 + rgb[:, :, 1] * 0.6 + rgb[:, :, 2] * 0.1
 
-    # --- the fur flow, from the coat's own shading --------------------------
-    soft = _box_blur(luma, SHELL_LUMA_BLUR)
-    gy, gx = np.gradient(soft)
-    mag = np.sqrt(gx * gx + gy * gy) + 1e-6
-    flow_x = -gy / mag          # along the strands
-    flow_y = gx / mag
-
-    # Smooth the vectors themselves.  The raw gradient of an AI texture is
-    # noisy, so every little bump sends the strands a different way and the
-    # coat reads as swirled rather than combed.  Blurring the vectors and
-    # renormalising makes the strands run parallel across a whole region -
-    # this is what brings the mask level with FluffyWorks' (anisotropy 4.2
-    # against their 5.3, where the raw gradient gave 1.8).
-    flow_x = _box_blur(flow_x, SHELL_FLOW_BLUR)
-    flow_y = _box_blur(flow_y, SHELL_FLOW_BLUR)
-    mag = np.sqrt(flow_x * flow_x + flow_y * flow_y) + 1e-6
-    flow_x /= mag
-    flow_y /= mag
-
-    # --- noise stretched along the flow -------------------------------------
     rng = np.random.default_rng(seed)
-    noise = np.zeros((height, width), dtype=np.float32)
-    amplitude, total = 1.0, 0.0
-    cells = 420
-    for _ in range(3):
-        noise += _value_noise(height, width, max(2, cells // 8), cells, rng) * amplitude
-        total += amplitude
-        amplitude *= 0.5
-        cells *= 2
-    noise /= total
+    primary_cones, shade_jitter = _hair_cones(
+        height, width, SHELL_HAIR_CELLS, rng, 0.32, 1.24, 0.40, 0.58)
+    undercoat_cones, _ = _hair_cones(
+        height, width, SHELL_UNDERCOAT_CELLS, rng, 0.18, 0.60, 0.38, 0.52)
+    cones = np.maximum(primary_cones, undercoat_cones)
 
-    ys, xs = np.mgrid[0:height, 0:width]
-    stretched = np.zeros((height, width), dtype=np.float32)
-    steps = 16
-    for k in range(1, steps + 1):
-        stretch = k * 1.5
-        stretched += _sample_bilinear(
-            noise, xs + flow_x * stretch, ys + flow_y * stretch)
-    stretched /= steps
-
-    # --- a fine octave for the strand detail --------------------------------
-    # The combed noise on its own is too smooth: FluffyWorks' mask has ~900
-    # strand crossings along a scanline against our ~400, so their strands are
-    # finer.  A second, much finer octave stretched along the same smoothed
-    # flow puts that detail back without undoing the combing.
-    fine = _value_noise(height, width, SHELL_FINE_CELLS // 8, SHELL_FINE_CELLS, rng)
-    fine_stretched = np.zeros((height, width), dtype=np.float32)
-    for k in range(1, 9):
-        fine_stretched += _sample_bilinear(
-            fine, xs + flow_x * k * 2.0, ys + flow_y * k * 2.0)
-    fine_stretched /= 8
-    stretched = stretched * (1.0 - SHELL_FINE_AMOUNT) + fine_stretched * SHELL_FINE_AMOUNT
-
-    # sharpen into wisps
-    lo, hi = np.percentile(stretched, [32.0, 86.0])
-    strands = np.clip((stretched - lo) / max(hi - lo, 1e-5), 0.0, 1.0)
-    strands = strands ** 1.25
-
-    alpha = np.clip(0.30 + strands * 0.70, 0.0, 1.0)
+    clump = np.clip(
+        0.85 + 0.20 * _value_noise(height, width, SHELL_CLUMP_CELLS, SHELL_CLUMP_CELLS, rng),
+        0.85, 1.05,
+    )
 
     # where fur may grow: the painted mask replaces the automatic coverage so
     # painting can both remove fur and put it back
@@ -1546,7 +1546,9 @@ def _make_shell_image(diffuse_img, name: str, tex_dir=None, seed: int = 7):
             mask_img.scale(width, height)
         painted = np.array(mask_img.pixels[:], dtype=np.float32).reshape(height, width, 4)
         coverage = np.nan_to_num(painted[:, :, 0])
-    alpha = alpha * coverage
+
+    alpha = np.clip(cones * clump * coverage, 0.0, 1.0)
+    rgb = np.clip(rgb * (1.0 + shade_jitter[:, :, None] * coverage[:, :, None]), 0.0, 1.0)
 
     out = np.zeros((height, width, 4), dtype=np.float32)
     out[:, :, :3] = rgb
@@ -1591,6 +1593,15 @@ def _make_shell_base(context, model, target_tris: int):
         bpy.ops.object.modifier_apply(modifier=mod.name)
         if tri_count(base) >= now:
             break
+
+    # Relax jagged AI-sculpted fur spikes on the shell envelope so the
+    # extruded shells grow from a smooth anatomical coat rather than shark fins.
+    smooth_mod = base.modifiers.new("HP_ShellSmooth", "SMOOTH")
+    smooth_mod.factor = 0.5
+    smooth_mod.iterations = 6
+    select_only([base])
+    bpy.ops.object.modifier_apply(modifier=smooth_mod.name)
+    _clean_mesh(base)
 
     return base
 
@@ -1691,6 +1702,45 @@ def _shell_material(model, shell_png: Path, layer: int, threshold: int):
     return mat
 
 
+def _smoothed_normals(mesh, passes: int = 3):
+    """Smooth vertex normals across mesh neighbors so shell extrusion avoids facet creases."""
+    import bmesh
+
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.normal_update()
+    norms = [v.normal.copy() for v in bm.verts]
+    for _ in range(passes):
+        nxt = []
+        for i, v in enumerate(bm.verts):
+            acc = norms[i].copy()
+            for e in v.link_edges:
+                other = e.other_vert(v)
+                acc += norms[other.index]
+            if acc.length_squared > 1e-12:
+                acc.normalize()
+            nxt.append(acc)
+        norms = nxt
+    bm.free()
+    return norms
+
+
+def _set_shell_ao(mesh, ao: float) -> None:
+    """Write uniform root-to-tip ambient occlusion into the shell's vertex color layer."""
+    ca = mesh.color_attributes
+    attr = ca.active_color or (ca[0] if len(ca) > 0 else None)
+    if attr is None:
+        attr = ca.new(name="Col", type="BYTE_COLOR", domain="CORNER")
+    ca.active_color = attr
+    try:
+        ca.render_color_index = list(ca).index(attr)
+    except Exception:
+        pass
+    n = len(attr.data)
+    if n > 0:
+        attr.data.foreach_set("color", [ao, ao, ao, 1.0] * n)
+
+
 def do_make_shells(context, creature: Creature, root: Path, settings) -> str:
     """Build the FluffyWorks-style shell stack (see the section comment above)."""
     model = objects_with("model")
@@ -1714,12 +1764,19 @@ def do_make_shells(context, creature: Creature, root: Path, settings) -> str:
             f"shell texture {shell_png.name} is missing - run Setup Material first")
 
     base = _make_shell_base(context, model, int(settings.shell_tris))
+    smooth_norms = _smoothed_normals(base.data, passes=3)
     spacing = float(settings.shell_spacing)
     gap = float(settings.shell_gap)
+    droop = float(getattr(settings, "shell_droop", 0.25))
+    # Skyrim creatures face +Y in object space, so -Y (backwards) + -Z (gravity) combs hair naturally.
+    comb_dir = Vector((0.0, -0.65, -0.75)).normalized()
+    total_h = count * spacing
 
     made = []
     for layer in range(1, count + 1):
-        threshold = int(round(SHELL_THRESHOLD_TOP * layer / max(count, 1)))
+        t = layer / max(count, 1)
+        t_ao = (layer - 1) / max(count - 1, 1)
+        threshold = int(round(SHELL_THRESHOLD_TOP * t))
         mat = _shell_material(model, shell_png, layer, threshold)
         shell = base.copy()
         shell.data = base.data.copy()
@@ -1730,14 +1787,17 @@ def do_make_shells(context, creature: Creature, root: Path, settings) -> str:
         # link first: applying a modifier needs the object in the view layer
         context.collection.objects.link(shell)
 
-        # Push the layer out along the skin's normal.  The first layer starts
-        # a gap away from the body: a layer that is coarser than the body
-        # cuts across it, and the gap keeps those facets inside the fur where
-        # they cannot be seen.
+        h = gap + layer * spacing
+        droop_amt = droop * (t ** 1.6) * total_h
         mesh = shell.data
         for v in mesh.vertices:
-            v.co += v.normal * (gap + layer * spacing)
+            n = smooth_norms[v.index]
+            t_comb = comb_dir - n * comb_dir.dot(n)
+            v.co += n * h + t_comb * droop_amt
         mesh.update()
+
+        ao = 0.28 + 0.72 * (t_ao ** 0.85)
+        _set_shell_ao(mesh, ao)
 
         tag([shell], "shell")
         shell["hp_shell_layer"] = layer
@@ -1833,6 +1893,7 @@ def postprocess_nif(path: Path) -> str:
             shader = shape.shader
             props = shader.properties
             props.shaderflags2_set(ShaderFlags2.DOUBLE_SIDED)
+            props.shaderflags2_set(ShaderFlags2.VERTEX_COLORS)
             props.shaderflags2_clear(ShaderFlags2.RIM_LIGHTING)
             props.shaderflags2_clear(ShaderFlags2.SOFT_LIGHTING)
             shader.properties = props
@@ -2057,22 +2118,26 @@ class HPSettings(bpy.types.PropertyGroup):
                     "0 = no fur",
     )
     shell_spacing: bpy.props.FloatProperty(
-        name="Shell spacing", default=0.25, min=0.01, max=2.0,
-        description="Distance between fur layers in Skyrim units (0.3 = 3 mm). "
+        name="Shell spacing", default=0.075, min=0.01, max=2.0,
+        description="Distance between fur layers in Skyrim units (0.075 = 1.1 mm). "
                     "Total fur length = layers x spacing",
     )
     shell_gap: bpy.props.FloatProperty(
-        name="Shell gap", default=0.3, min=0.0, max=10.0,
+        name="Shell gap", default=0.02, min=0.0, max=10.0,
         description="How far the first layer sits above the body. A layer "
                     "coarser than the body cuts across it, and the gap keeps "
                     "those facets inside the fur where they cannot be seen",
     )
     shell_tris: bpy.props.IntProperty(
-        name="Shell tris", default=6000, min=0, max=60000,
+        name="Shell tris", default=8000, min=0, max=60000,
         description="Triangle budget for the mesh each fur layer is built from. "
                     "0 = same as the body, which is what the layers need to hug "
                     "it - a lower number is cheaper but the layers cut through "
                     "a high poly body",
+    )
+    shell_droop: bpy.props.FloatProperty(
+        name="Shell droop", default=0.25, min=0.0, max=2.0,
+        description="How strongly fur combs backward and droops with gravity from root to tip",
     )
     fur_count: bpy.props.IntProperty(
         name="Fur strands", default=0, min=0, max=15000,
@@ -2539,6 +2604,7 @@ class HP_PT_panel(bpy.types.Panel):
         box.prop(s, "shell_spacing")
         box.prop(s, "shell_gap")
         box.prop(s, "shell_tris")
+        box.prop(s, "shell_droop")
         box.operator("hp.make_shells", icon="MOD_MESHDEFORM")
 
         box = layout.box()
